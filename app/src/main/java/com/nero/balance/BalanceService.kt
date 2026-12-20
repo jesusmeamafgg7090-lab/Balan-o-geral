@@ -30,7 +30,7 @@ class BalanceService : Service() {
         var status: String = "Iniciando…"
     }
 
-    private val engine = BalanceEngine()
+    private lateinit var engine: BalanceEngine
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var prefs: SharedPreferences
     private lateinit var audio: AudioManager
@@ -43,7 +43,6 @@ class BalanceService : Service() {
         }
     }
 
-    // fone entrou/saiu (cabo, bluetooth): recria o efeito para ele não se perder
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
             scheduleRestart()
@@ -65,6 +64,7 @@ class BalanceService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        engine = BalanceEngine(applicationContext)
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val ch = NotificationChannel(CHANNEL, "Balanço de som", NotificationManager.IMPORTANCE_LOW)
@@ -118,10 +118,10 @@ class BalanceService : Service() {
     private fun refreshStatus() {
         val b = prefs.getInt(KEY, 50)
         status = if (engine.isAlive()) {
-            if (b == 50) "Ativo • centralizado (áudio sem alteração)"
+            if (b == 50) "Ativo • centralizado"
             else "Ativo • balanço aplicado"
         } else {
-            "Efeito indisponível: " + (engine.lastError ?: "sem controle do efeito")
+            "Balanço indisponível: " + (engine.lastError ?: "sem permissão")
         }
     }
 
