@@ -1,150 +1,88 @@
-ñpackage com.nero.balance
+package com.bearinmind.equalizer314.audio
 
-import android.media.audiofx.AudioEffect
-import android.media.audiofx.DynamicsProcessing
-import kotlin.math.log10
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.bearinmind.equalizer314.dsp.HrirSet
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.random.Random
 
-class BalanceEngine {
+/** PipeWire's convolver through the JNI bridge vs. a plain direct convolution, fed in awkward chunk sizes. */
+@RunWith(AndroidJUnit4::class)
+class HrirConvolverTest {
 
-    companion object {
-        // prioridade alta para tomar o controle se outro app já estiver na sessão global
-        private const val PRIORITY = 10000
-    }
+    private val rnd = Random(128)
 
-    private var dp: DynamicsProcessing? = null
-    private var mode = 1 // 1 = ganho de entrada, 2 = bandas do EQ
-    private var balance = 50
+    private fun ir(len: Int) = FloatArray(len) { (rnd.nextFloat() - 0.5f) * exp(-it / (len / 5f)) }
+    private fun noise(n: Int) = FloatArray(n) { rnd.nextFloat() - 0.5f }
 
-    @Volatile
-    var lastError: String? = null
-
-    fun start(initialBalance: Int): Boolean {
-        release()
-        balance = initialBalance.coerceIn(0, 100)
-        val log = StringBuilder()
-        log.append("DP existe no sistema: ").append(hasDynamicsProcessing()).append("\n")
-
-        val creators: List<Pair<String, () -> DynamicsProcessing>> = listOf(
-            "padrão" to { DynamicsProcessing(PRIORITY, 0, null) },
-            "2 canais" to { DynamicsProcessing(PRIORITY, 0, customConfig()) }
-        )
-
-        for ((name, create) in creators) {
-            var created: DynamicsProcessing? = null
-            try {
-                created = create()
-            } catch (t: Throwable) {
-                log.append(name).append(" criar: ").append(describe(t)).append("\n")
-            }
-            val effect = created ?: continue
-
-            for (m in 1..2) {
-                try {
-                    if (!effect.hasControl()) {
-                        throw IllegalStateException("sem controle do efeito")
-                    }
-                    dp = effect
-                    mode = m
-                    effect.setEnabled(true)
-                    setGains(effect, -1f, -1f) // teste com ganho diferente de zero
-                    push()
-                    lastError = null
-                    return true
-                } catch (t: Throwable) {
-                    log.append(name).append(" método ").append(m).append(": ")
-                        .append(describe(t)).append("\n")
-                }
-            }
-            dp = null
-            try {
-                effect.release()
-            } catch (t: Throwable) {
-            }
+    private fun direct(x: FloatArray, h: FloatArray?): DoubleArray {
+        val y = DoubleArray(x.size)
+        h ?: return y
+        for (n in x.indices) {
+            var acc = 0.0
+            val kMax = minOf(n, h.size - 1)
+            for (k in 0..kMax) acc += h[k].toDouble() * x[n - k]
+            y[n] = acc
         }
-
-        lastError = log.toString().trim()
-        return false
+        return y
     }
 
-    fun setBalance(value: Int) {
-        balance = value.coerceIn(0, 100)
-        try {
-            push()
-        } catch (t: Throwable) {
-            lastError = describe(t)
-            release()
+    /** Runs [frames] of stereo noise through [set] in chunks of [sizes] (repeating); returns max error relative to the signal peak. */
+    private fun relativeError(set: HrirSet, frames: Int, sizes: IntArray): Double {
+        val conv = HrirConvolver.create(set, 1024)
+        assertNotNull("native engine", conv)
+        val xl = noise(frames)
+        val xr = noise(frames)
+        val buf = FloatArray(frames * 2) { i -> if (i % 2 == 0) xl[i / 2] else xr[i / 2] }
+        var pos = 0
+        var i = 0
+        while (pos < frames) {
+            val n = minOf(sizes[i++ % sizes.size], frames - pos)
+            val chunk = buf.copyOfRange(pos * 2, (pos + n) * 2)
+            conv!!.process(chunk, n)
+            chunk.copyInto(buf, pos * 2)
+            pos += n
         }
-    }
-
-    fun isAlive(): Boolean {
-        val e = dp ?: return false
-        return try {
-            e.hasControl()
-        } catch (t: Throwable) {
-            false
+        conv!!.release()
+        val crossfeed = set.lr != null && set.rl != null
+        val ll = direct(xl, set.ll); val rr = direct(xr, set.rr)
+        val lr = if (crossfeed) direct(xl, set.lr) else DoubleArray(frames)
+        val rl = if (crossfeed) direct(xr, set.rl) else DoubleArray(frames)
+        var maxErr = 0.0
+        var peak = 0.0
+        for (n in 0 until frames) {
+            val el = ll[n] + rl[n]
+            val er = lr[n] + rr[n]
+            peak = maxOf(peak, abs(el), abs(er))
+            maxErr = maxOf(maxErr, abs(buf[2 * n] - el), abs(buf[2 * n + 1] - er))
         }
+        return maxErr / peak
     }
 
-    fun release() {
-        try {
-            dp?.release()
-        } catch (t: Throwable) {
-        }
-        dp = null
+    @Test
+    fun trueStereoMatchesDirectConvolution() {
+        // 3000 taps: one head partition; chunks smaller, equal and larger than the 1024-frame block.
+        val set = HrirSet(ir(3000), ir(3000), ir(3000), ir(3000), 48000, 14, 48000)
+        val err = relativeError(set, 20000, intArrayOf(1024, 333, 1024, 7, 2000, 512, 1))
+        assertTrue("relative error $err", err < 1e-4)
     }
 
-    private fun push() {
-        val e = dp ?: return
-        val left = if (balance <= 50) 1.0 else (100 - balance) / 50.0
-        val right = if (balance >= 50) 1.0 else balance / 50.0
-        setGains(e, toDb(left), toDb(right))
-        // no 50/50 o efeito desliga e o áudio passa limpo
-        e.setEnabled(balance != 50)
+    @Test
+    fun longImpulseUsesTailPartitions() {
+        // 20000 taps: past the 8192-sample head, so the 4096-block tail partition runs too (PipeWire's tail-timing bug showed here as ~4.5%).
+        val set = HrirSet(ir(20000), ir(20000), ir(20000), ir(20000), 48000, 4, 48000)
+        val err = relativeError(set, 24000, intArrayOf(1024, 333, 2000, 7, 4096))
+        assertTrue("relative error $err", err < 1e-4)
     }
 
-    private fun setGains(e: DynamicsProcessing, gl: Float, gr: Float) {
-        if (mode == 1) {
-            e.setInputGainbyChannel(0, gl)
-            e.setInputGainbyChannel(1, gr)
-        } else {
-            setBands(e, 0, gl)
-            setBands(e, 1, gr)
-        }
+    @Test
+    fun plainStereoKeepsSidesApart() {
+        val set = HrirSet(ir(800), null, null, ir(800), 48000, 2, 48000)
+        val err = relativeError(set, 8000, intArrayOf(1024, 100))
+        assertTrue("relative error $err", err < 1e-4)
     }
-
-    private fun setBands(e: DynamicsProcessing, ch: Int, gain: Float) {
-        val n = e.getPreEqByChannelIndex(ch).bandCount
-        for (b in 0 until n) {
-            val band = e.getPreEqBandByChannelIndex(ch, b)
-            band.setEnabled(true)
-            band.setGain(gain)
-            e.setPreEqBandByChannelIndex(ch, b, band)
-        }
-    }
-
-    private fun customConfig(): DynamicsProcessing.Config =
-        DynamicsProcessing.Config.Builder(
-            DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-            2,
-            true, 1,
-            false, 0,
-            false, 0,
-            false
-        ).build()
-
-    private fun hasDynamicsProcessing(): String =
-        try {
-            val list = AudioEffect.queryEffects()
-            if (list == null) "?"
-            else if (list.any { it.type == AudioEffect.EFFECT_TYPE_DYNAMICS_PROCESSING }) "sim"
-            else "NÃO"
-        } catch (t: Throwable) {
-            "?"
-        }
-
-    private fun toDb(g: Double): Float =
-        if (g < 0.001) -80f else (20.0 * log10(g)).toFloat()
-
-    private fun describe(t: Throwable): String =
-        t.javaClass.simpleName + ": " + (t.message ?: "")
 }
