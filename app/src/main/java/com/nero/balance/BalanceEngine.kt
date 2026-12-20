@@ -6,6 +6,7 @@ import kotlin.math.log10
 class BalanceEngine {
 
     private var dp: DynamicsProcessing? = null
+    private var mode = 1 // 1 = ganho de entrada, 2 = bandas do EQ
     private var balance = 50
 
     @Volatile
@@ -14,29 +15,55 @@ class BalanceEngine {
     fun start(initialBalance: Int): Boolean {
         release()
         balance = initialBalance.coerceIn(0, 100)
-        return try {
-            val config = DynamicsProcessing.Config.Builder(
-                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-                2,
-                false, 0,
-                false, 0,
-                false, 0,
-                false
-            ).build()
-            dp = DynamicsProcessing(0, 0, config)
-            lastError = null
-            applyGains()
-            true
-        } catch (t: Throwable) {
-            lastError = t.javaClass.simpleName + ": " + (t.message ?: "")
-            release()
-            false
+        val log = StringBuilder()
+
+        val creators: List<Pair<String, () -> DynamicsProcessing>> = listOf(
+            "padrão" to { DynamicsProcessing(0) },
+            "2 canais" to { DynamicsProcessing(0, 0, customConfig()) }
+        )
+
+        for ((name, create) in creators) {
+            var created: DynamicsProcessing? = null
+            try {
+                created = create()
+            } catch (t: Throwable) {
+                log.append(name).append(" criar: ").append(describe(t)).append("\n")
+            }
+            val effect = created ?: continue
+
+            for (m in 1..2) {
+                try {
+                    dp = effect
+                    mode = m
+                    effect.setEnabled(true)
+                    setGains(effect, -1f, -1f) // teste com ganho diferente de zero
+                    push()
+                    lastError = null
+                    return true
+                } catch (t: Throwable) {
+                    log.append(name).append(" método ").append(m).append(": ")
+                        .append(describe(t)).append("\n")
+                }
+            }
+            dp = null
+            try {
+                effect.release()
+            } catch (t: Throwable) {
+            }
         }
+
+        lastError = log.toString().trim()
+        return false
     }
 
     fun setBalance(value: Int) {
         balance = value.coerceIn(0, 100)
-        applyGains()
+        try {
+            push()
+        } catch (t: Throwable) {
+            lastError = describe(t)
+            release()
+        }
     }
 
     fun isAlive(): Boolean {
@@ -56,20 +83,48 @@ class BalanceEngine {
         dp = null
     }
 
-    private fun applyGains() {
+    private fun push() {
         val e = dp ?: return
         val left = if (balance <= 50) 1.0 else (100 - balance) / 50.0
         val right = if (balance >= 50) 1.0 else balance / 50.0
-        try {
-            e.setInputGainbyChannel(0, toDb(left))
-            e.setInputGainbyChannel(1, toDb(right))
-            // no 50/50 o efeito desliga e o áudio passa limpo
-            e.setEnabled(balance != 50)
-        } catch (t: Throwable) {
-            lastError = t.javaClass.simpleName + ": " + (t.message ?: "")
+        setGains(e, toDb(left), toDb(right))
+        // no 50/50 o efeito desliga e o áudio passa limpo
+        e.setEnabled(balance != 50)
+    }
+
+    private fun setGains(e: DynamicsProcessing, gl: Float, gr: Float) {
+        if (mode == 1) {
+            e.setInputGainbyChannel(0, gl)
+            e.setInputGainbyChannel(1, gr)
+        } else {
+            setBands(e, 0, gl)
+            setBands(e, 1, gr)
         }
     }
 
+    private fun setBands(e: DynamicsProcessing, ch: Int, gain: Float) {
+        val n = e.getPreEqByChannelIndex(ch).bandCount
+        for (b in 0 until n) {
+            val band = e.getPreEqBandByChannelIndex(ch, b)
+            band.setEnabled(true)
+            band.setGain(gain)
+            e.setPreEqBandByChannelIndex(ch, b, band)
+        }
+    }
+
+    private fun customConfig(): DynamicsProcessing.Config =
+        DynamicsProcessing.Config.Builder(
+            DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+            2,
+            true, 1,
+            false, 0,
+            false, 0,
+            false
+        ).build()
+
     private fun toDb(g: Double): Float =
         if (g < 0.001) -80f else (20.0 * log10(g)).toFloat()
+
+    private fun describe(t: Throwable): String =
+        t.javaClass.simpleName + ": " + (t.message ?: "")
 }
