@@ -1,9 +1,15 @@
-package com.nero.balance
+ñpackage com.nero.balance
 
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import kotlin.math.log10
 
 class BalanceEngine {
+
+    companion object {
+        // prioridade alta para tomar o controle se outro app já estiver na sessão global
+        private const val PRIORITY = 10000
+    }
 
     private var dp: DynamicsProcessing? = null
     private var mode = 1 // 1 = ganho de entrada, 2 = bandas do EQ
@@ -16,10 +22,11 @@ class BalanceEngine {
         release()
         balance = initialBalance.coerceIn(0, 100)
         val log = StringBuilder()
+        log.append("DP existe no sistema: ").append(hasDynamicsProcessing()).append("\n")
 
         val creators: List<Pair<String, () -> DynamicsProcessing>> = listOf(
-            "padrão" to { DynamicsProcessing(0) },
-            "2 canais" to { DynamicsProcessing(0, 0, customConfig()) }
+            "padrão" to { DynamicsProcessing(PRIORITY, 0, null) },
+            "2 canais" to { DynamicsProcessing(PRIORITY, 0, customConfig()) }
         )
 
         for ((name, create) in creators) {
@@ -33,6 +40,9 @@ class BalanceEngine {
 
             for (m in 1..2) {
                 try {
+                    if (!effect.hasControl()) {
+                        throw IllegalStateException("sem controle do efeito")
+                    }
                     dp = effect
                     mode = m
                     effect.setEnabled(true)
@@ -121,6 +131,16 @@ class BalanceEngine {
             false, 0,
             false
         ).build()
+
+    private fun hasDynamicsProcessing(): String =
+        try {
+            val list = AudioEffect.queryEffects()
+            if (list == null) "?"
+            else if (list.any { it.type == AudioEffect.EFFECT_TYPE_DYNAMICS_PROCESSING }) "sim"
+            else "NÃO"
+        } catch (t: Throwable) {
+            "?"
+        }
 
     private fun toDb(g: Double): Float =
         if (g < 0.001) -80f else (20.0 * log10(g)).toFloat()
